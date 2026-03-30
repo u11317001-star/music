@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>AI 音樂籌碼控制器 - 文字正寫版</title>
+    <style>
+        body { font-family: 'Microsoft JhengHei', 'Open Sans', sans-serif; text-align: center; background: #121212; color: white; margin: 0; padding: 20px; }
+        .header { margin-bottom: 20px; }
+        h2 { color: #00d4ff; margin: 0; font-weight: 800; font-size: 2em;}
+        p { color: #aaa; margin-top: 5px; }
+
+        #container { position: relative; display: inline-block; background: #000; border: 4px solid #333; border-radius: 12px; line-height: 0; box-shadow: 0 10px 25px rgba(0,0,0,0.6); overflow: hidden; }
+        
+        /* 鏡像畫布 (只放視訊) */
+        #videoCanvas { transform: scaleX(-1); border-radius: 8px; z-index: 1; }
+        
+        /* 正寫畫布 (放 UI 框格與文字，疊加在視訊上方) */
+        #uiCanvas { position: absolute; top: 0; left: 0; z-index: 2; border-radius: 8px; pointer-events: none; }
+
+        .panel { margin-top: 15px; padding: 20px; background: #222; border-radius: 10px; display: inline-block; min-width: 450px; box-shadow: 0 4px 15px rgba(0,0,0,0.4); }
+        audio { width: 100%; height: 40px; }
+        button { padding: 12px 30px; font-size: 20px; cursor: pointer; background: #00d4ff; border: none; border-radius: 6px; font-weight: bold; margin-bottom: 15px; transition: background 0.2s; }
+        button:hover { background: #0099bb; }
+        #status { font-size: 1.2em; color: #ffeb3b; margin-top: 10px; font-weight: 500;}
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <h2>音樂籌碼控制器</h2>
+        <p>操作指南：將籌碼放入框格，即可輕鬆控制</p>
+        <button onclick="startSystem()">1. 點此啟動系統</button>
+    </div>
+
+    <div id="container">
+        <canvas id="videoCanvas" width="640" height="480"></canvas>
+        <canvas id="uiCanvas" width="640" height="480"></canvas>
+        <video id="webcam" width="640" height="480" autoplay playsinline style="display:none;"></video>
+    </div>
+
+    <div class="panel">
+        <audio id="myAudio" controls loop>
+            <source src="https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3" type="audio/mpeg">
+        </audio>
+        <div id="status">目前狀態：尚未啟動</div>
+    </div>
+
+    <script>
+        const video = document.getElementById('webcam');
+        
+        // 畫布設定
+        const videoCanvas = document.getElementById('videoCanvas');
+        const vCtx = videoCanvas.getContext('2d');
+        const uiCanvas = document.getElementById('uiCanvas');
+        const uCtx = uiCanvas.getContext('2d');
+        
+        const audio = document.getElementById('myAudio');
+        const statusDiv = document.getElementById('status');
+
+        const canvasWidth = 640;
+        const canvasHeight = 480;
+
+        // 框格設定 (x, y 為螢幕視覺座標)
+        const zones = {
+            playPause: { x: 50, y: 165, w: 160, h: 160, color: '#ff4444', label: '開/關', type: 'red' },
+            volUp: { x: 430, y: 50, w: 160, h: 160, color: '#ffeb3b', label: '音量+', type: 'yellow' },
+            volDown: { x: 430, y: 280, w: 160, h: 160, color: '#ffeb3b', label: '音量-', type: 'yellow' }
+        };
+
+        let lastRedActive = false;
+        let lastActionTime = 0;
+        let isSystemRunning = false;
+
+        async function startSystem() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { width: canvasWidth, height: canvasHeight } });
+                video.srcObject = stream;
+                isSystemRunning = true;
+                statusDiv.innerText = "狀態：系統運作中！請放入籌碼";
+                statusDiv.style.color = "#4CAF50";
+                requestAnimationFrame(update);
+            } catch (err) {
+                statusDiv.innerText = "狀態：錯誤 - 無法開啟攝影機 (" + err.message + ")";
+                statusDiv.style.color = "#ff4444";
+            }
+        }
+
+        function update() {
+            if (!isSystemRunning) return;
+
+            // 1. 將影片繪製到鏡像畫布，提供鏡像視訊效果
+            vCtx.drawImage(video, 0, 0, canvasWidth, canvasHeight);
+            
+            // 2. 清除正寫畫布，準備畫 UI
+            uCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+            
+            // 3. 取得像素資料 (從未鏡像的原始視訊中取得，辨識才準確)
+            const frameData = vCtx.getImageData(0, 0, canvasWidth, canvasHeight);
+            const pixels = frameData.data;
+
+            // 4. 處理三個偵測區
+            Object.keys(zones).forEach(key => {
+                const zone = zones[key];
+                
+                // 檢查色彩 (傳入原始像素，辨識時需要進行座標轉換)
+                const isActive = checkColorInMirroredZone(zone, pixels);
+                
+                // 繪製 UI 框格 (畫在正寫畫布，文字才是正的)
+                drawZoneUI(zone, isActive);
+
+                // 控制邏輯
+                handleControl(key, isActive);
+            });
+
+            requestAnimationFrame(update);
+        }
+
+        // 當影像鏡像時，辨識邏輯需要特殊處理：螢幕視覺上的左側(x=50)，對應到原始像素的右側(x=590)
+        function checkColorInMirroredZone(zone, pixels) {
+            let matches = 0;
+            const step = 4;
+            
+            // 計算原始像素區域 (水平翻轉 mapping)
+            const rawStartX = canvasWidth - zone.x - zone.w;
+            const rawEndX = canvasWidth - zone.x;
+
+            for (let y = zone.y; y < zone.y + zone.h; y += step) {
+                for (let rx = rawStartX; rx < rawEndX; rx += step) {
+                    const i = (y * canvasWidth + rx) * 4;
+                    const r = pixels[i], g = pixels[i+1], b = pixels[i+2];
+
+                    if (zone.type === 'red') {
+                        if (r > 150 && r > g * 1.6 && r > b * 1.6) matches++;
+                    } else {
+                        if (r > 150 && g > 150 && b < 100) matches++;
+                    }
+                }
+            }
+            return matches > 100; // 判定面積門檻
+        }
+
+        // 在非鏡像的透明畫布上畫框格與文字
+        function drawZoneUI(zone, isActive) {
+            // 設定樣式
+            const targetColor = isActive ? zone.color : "rgba(255,255,255,0.4)";
+            uCtx.strokeStyle = targetColor;
+            uCtx.lineWidth = isActive ? 10 : 3;
+            uCtx.fillStyle = isActive ? targetColor : "#ffffff";
+            
+            // 1. 畫矩形框
+            uCtx.strokeRect(zone.x, zone.y, zone.w, zone.h);
+            
+            // 2. 畫正寫文字
+            uCtx.font = "bold 26px 'Microsoft JhengHei', Arial";
+            uCtx.textAlign = 'center';
+            uCtx.fillText(zone.label, zone.x + zone.w/2, zone.y - 12); // 文字置中對齊在框格上方
+        }
+
+        function handleControl(type, isActive) {
+            const now = Date.now();
+            if (!isActive) {
+                if (type === 'playPause') lastRedActive = false;
+                return;
+            }
+
+            if (now - lastActionTime < 500) return; // 冷卻時間
+
+            if (type === 'playPause' && !lastRedActive) {
+                if (audio.paused) audio.play(); else audio.pause();
+                lastRedActive = true;
+                lastActionTime = now;
+            } else if (type === 'volUp') {
+                audio.volume = Math.min(1, audio.volume + 0.1);
+                lastActionTime = now;
+            } else if (type === 'volDown') {
+                audio.volume = Math.max(0, audio.volume - 0.1);
+                lastActionTime = now;
+            }
+        }
+    </script>
+</body>
+</html>
